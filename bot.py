@@ -11,6 +11,8 @@ import asyncio
 import html
 import re
 import aiohttp
+from telethon import TelegramClient
+from telethon.sessions import StringSession
 
 # Настройка логгирования
 logging.basicConfig(
@@ -32,6 +34,9 @@ def require_env(name: str) -> str:
 TOKEN = require_env("BOT_TOKEN")
 OWNER_ID = int(require_env("OWNER_ID"))  # /ping (только ему) и /rule34 (ему и админам)
 DB_PATH = os.environ.get("DB_PATH") or "mute_bot.db"
+# Ключи с my.telegram.org: с ними /all зовёт всех, без них - только тех, кого бот уже видел
+API_ID = int(os.environ.get("API_ID") or 0)
+API_HASH = os.environ.get("API_HASH") or ""
 START_TIME = time.monotonic()
 ADMIN_IDS = {int(x) for x in require_env("ADMIN_IDS").split(",")}
 CHANNEL_ID = int(require_env("CHANNEL_ID"))
@@ -148,6 +153,12 @@ def init_db():
     CREATE TABLE IF NOT EXISTS gifs (
         kind TEXT PRIMARY KEY,
         file_id TEXT
+    )''')
+    
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS mtproto_session (
+        bot_id INTEGER PRIMARY KEY,
+        session TEXT
     )''')
     
     conn.commit()
@@ -1243,6 +1254,24 @@ async def track_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if left:
             forget_member(chat.id, left.id)
 
+async def fetch_members(chat_id):
+    """Полный список участников через MTProto: в обычном Bot API его нет."""
+    # Сессия хранится в базе: частые входы по токену Telegram ограничивает
+    rows = db_query('SELECT session FROM mtproto_session WHERE bot_id = ?', (BOT_ID,))
+    client = TelegramClient(StringSession(rows[0][0] if rows else ""), API_ID, API_HASH, receive_updates=False, flood_sleep_threshold=20)
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            await client.sign_in(bot_token=TOKEN)
+            db_query('INSERT OR REPLACE INTO mtproto_session VALUES (?, ?)', (BOT_ID, client.session.save()))
+        return [
+            (user.id, " ".join(filter(None, (user.first_name, user.last_name))))
+            async for user in client.iter_participants(chat_id)
+            if not user.bot and not user.deleted
+        ]
+    finally:
+        await client.disconnect()
+
 async def send_mentions(bot, chat_id, people, header):
     """Рассылает упоминания пачками."""
     for start in range(0, len(people), MENTIONS_PER_MESSAGE):
@@ -1263,7 +1292,7 @@ async def send_mentions(bot, chat_id, people, header):
                 break
 
 async def all_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/all [текст] - упоминает всех известных участников чата. Только админы и владелец."""
+    """/all [текст] - упоминает всех участников чата. Только админы и владелец."""
     message, chat = update.effective_message, update.effective_chat
     if not await is_staff(update.effective_user):
         return
@@ -1275,11 +1304,20 @@ async def all_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await message.reply_text("Перекличка уже идёт. Остановить: /stopall")
         return
 
-    for admin in await context.bot.get_chat_administrators(chat.id):
-        remember_member(chat.id, admin.user)
+    members = []
+    if API_ID and API_HASH:
+        try:
+            members = await asyncio.wait_for(fetch_members(chat.id), 60)
+        except Exception as e:
+            logger.error(f"Не удалось получить список участников: {type(e).__name__}")
+            await message.reply_text("⚠️ Полный список получить не удалось, зову только тех, кого знаю.")
+    if not members:
+        for admin in await context.bot.get_chat_administrators(chat.id):
+            remember_member(chat.id, admin.user)
+        members = db_query('SELECT user_id, name FROM chat_members WHERE chat_id = ?', (chat.id,))
     banned = context.bot_data.get("banned", {})
     people = [
-        row for row in db_query('SELECT user_id, name FROM chat_members WHERE chat_id = ?', (chat.id,))
+        row for row in members
         if row[0] not in banned and row[0] != update.effective_user.id
     ]
     if not people:

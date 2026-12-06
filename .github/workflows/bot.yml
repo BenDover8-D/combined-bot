@@ -54,6 +54,8 @@ jobs:
           LOG_LEVEL: ERROR # логи публичного репозитория видны всем
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           OWNER_ID: ${{ secrets.OWNER_ID }}
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
           ADMIN_IDS: ${{ secrets.ADMIN_IDS }}
           CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
           CHAT_IDS: ${{ secrets.CHAT_IDS }}
