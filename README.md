@@ -86,8 +86,8 @@ gh secret set -f .env
 | `ADMIN_IDS` | ID админов через запятую |
 | `CHANNEL_ID` | ID канала |
 | `CHAT_IDS` | ID чатов через запятую |
-| `PAY_MIR`, `PAY_YOOMONEY`, `PAY_USDT` | реквизиты |
-| `PAY_VISA_DONATE`, `PAY_VISA_PRICE` | карта Visa для `/donate` и для прайса |
+| `PAY_MIR`, `PAY_YOOMONEY` | реквизиты |
+| `PAY_VISA_PRICE` | карта Visa для `/donate` и прайса |
 
 ## 6. Запустить
 

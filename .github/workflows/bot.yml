@@ -59,9 +59,7 @@ jobs:
           CHAT_IDS: ${{ secrets.CHAT_IDS }}
           PAY_MIR: ${{ secrets.PAY_MIR }}
           PAY_YOOMONEY: ${{ secrets.PAY_YOOMONEY }}
-          PAY_VISA_DONATE: ${{ secrets.PAY_VISA_DONATE }}
           PAY_VISA_PRICE: ${{ secrets.PAY_VISA_PRICE }}
-          PAY_USDT: ${{ secrets.PAY_USDT }}
         run: |
           # GitHub прячет в логах секрет целиком, а ID в списках - по одному - нет
           for id in ${ADMIN_IDS//,/ } ${CHAT_IDS//,/ }; do echo "::add-mask::$id"; done
