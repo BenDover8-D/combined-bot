@@ -1,12 +1,14 @@
 from telegram import Update, User
-from telegram.ext import ApplicationBuilder, Application, CommandHandler, MessageHandler, ContextTypes, filters, CallbackQueryHandler
+from telegram.ext import ApplicationBuilder, Application, CommandHandler, MessageHandler, ContextTypes, filters, CallbackQueryHandler, TypeHandler
 from telegram.constants import ParseMode
+from telegram.error import RetryAfter, TelegramError
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 import time
 import logging
 import sqlite3
 import os
 import asyncio
+import html
 import re
 import aiohttp
 
@@ -44,10 +46,13 @@ PAY_VISA_DONATE = require_env("PAY_VISA_DONATE")
 PAY_VISA_PRICE = require_env("PAY_VISA_PRICE")
 PAY_USDT = require_env("PAY_USDT")
 
-# ID гифок
-MUTE_GIF_ID = "CgACAgQAAxkBAAEe9L1opIRVSivzWpTcb4GJUwNdJfc_NwACugQAAk4i_VB6WLuDDtMBGTYE"
-BAN_GIF_ID = "CgACAgIAAxkBAAEe8jNoo2UEJrb7WnX6fn8lUYfnrnUqhQACskIAApVeiUnD6cEHheS4nTYE"
-WELCOME_GIF = "CgACAgIAAxkBAAEfNVRov657l46rPL6k2LpspV3k3ba0ggACBCIAApi24UiF1hB9lcBQ7zYE"
+# Гифки задаются командой /setgif и хранятся в базе: file_id у каждого бота свои
+GIF_KINDS = {"mute": "мут", "ban": "бан", "welcome": "приветствие"}
+
+# Перекличка /all
+MENTIONS_PER_MESSAGE = 5  # при большем числе упоминаний Telegram уведомляет не всех
+MENTION_DELAY = 3.5  # секунд; лимит Telegram - 20 сообщений в минуту на группу
+TELEGRAM_SERVICE_ID = 777000  # от его имени приходят посты канала
 
 RULES_MESSAGE = (
     "Правила чата:\n"
@@ -131,6 +136,20 @@ def init_db():
         username TEXT PRIMARY KEY,
         user_id INTEGER,
         last_updated REAL
+    )''')
+    
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS chat_members (
+        chat_id INTEGER,
+        user_id INTEGER,
+        name TEXT,
+        PRIMARY KEY (chat_id, user_id)
+    )''')
+    
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS gifs (
+        kind TEXT PRIMARY KEY,
+        file_id TEXT
     )''')
     
     conn.commit()
@@ -487,6 +506,33 @@ def get_username_cache(username):
     finally:
         conn.close()
 
+def db_query(sql, params=()):
+    """Выполняет один запрос и возвращает строки результата."""
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        with conn:
+            return conn.execute(sql, params).fetchall()
+    finally:
+        conn.close()
+
+def get_gif(kind):
+    rows = db_query('SELECT file_id FROM gifs WHERE kind = ?', (kind,))
+    return rows[0][0] if rows else None
+
+known_members = {}  # (chat_id, user_id) -> имя, чтобы не писать в базу на каждое сообщение
+
+def remember_member(chat_id, user):
+    if user.is_bot or user.id == TELEGRAM_SERVICE_ID:
+        return
+    if known_members.get((chat_id, user.id)) == user.full_name:
+        return
+    db_query('INSERT OR REPLACE INTO chat_members VALUES (?, ?, ?)', (chat_id, user.id, user.full_name))
+    known_members[(chat_id, user.id)] = user.full_name
+
+def forget_member(chat_id, user_id):
+    known_members.pop((chat_id, user_id), None)
+    db_query('DELETE FROM chat_members WHERE chat_id = ? AND user_id = ?', (chat_id, user_id))
+
 async def is_admin(user_id: int) -> bool:
     return user_id in ADMIN_IDS
 
@@ -666,11 +712,15 @@ async def mute_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.bot_data['username_cache'][target.username.lower()] = target.id
     
     try:
-        await context.bot.send_animation(
-            chat_id=update.effective_chat.id,
-            animation=MUTE_GIF_ID,
-            caption=f"🔇 {username} получил мут!"
-        )
+        gif = get_gif("mute")
+        if gif:
+            await context.bot.send_animation(
+                chat_id=update.effective_chat.id,
+                animation=gif,
+                caption=f"🔇 {username} получил мут!"
+            )
+        else:
+            await update.message.reply_text(f"🔇 {username} получил мут!")
     except Exception as e:
         logger.error(f"Ошибка отправки гифки мута: {e}")
         await update.message.reply_text(f"🔇 {username} получил мут!")
@@ -749,11 +799,15 @@ async def ban_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.bot_data['username_cache'][target.username.lower()] = target.id
     
     try:
-        await context.bot.send_animation(
-            chat_id=update.effective_chat.id,
-            animation=BAN_GIF_ID,
-            caption=f"👋 {username} получил бан!"
-        )
+        gif = get_gif("ban")
+        if gif:
+            await context.bot.send_animation(
+                chat_id=update.effective_chat.id,
+                animation=gif,
+                caption=f"👋 {username} получил бан!"
+            )
+        else:
+            await update.message.reply_text(f"👋 {username} получил бан!")
     except Exception as e:
         logger.error(f"Ошибка отправки гифки бана: {e}")
         await update.message.reply_text(f"👋 {username} получил бан!")
@@ -1160,17 +1214,110 @@ async def cleanup_deleted_accounts(update: Update, context: ContextTypes.DEFAULT
 
 async def welcome_new_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
-        if update.message and update.message.new_chat_members:
+        gif = get_gif("welcome")
+        if gif and update.message and update.message.new_chat_members:
             for member in update.message.new_chat_members:
                 # Приветствуем гифкой, правила - по команде /rule34
-                await update.message.reply_animation(WELCOME_GIF)
+                await update.message.reply_animation(gif)
     except Exception as e:
         print(f"Ошибка: {e}")
 
+async def is_staff(user) -> bool:
+    return bool(user) and (user.id == OWNER_ID or await is_admin(user.id))
+
+async def track_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Запоминает участников для /all: Telegram не отдаёт ботам список участников."""
+    chat = update.effective_chat
+    if not chat or chat.id not in CHAT_IDS:
+        return
+    if update.chat_member:
+        member = update.chat_member.new_chat_member
+        if member.status in ("left", "kicked") or getattr(member, "is_member", True) is False:
+            forget_member(chat.id, member.user.id)
+        else:
+            remember_member(chat.id, member.user)
+    elif update.message:
+        left = update.message.left_chat_member
+        if update.message.from_user and not left:
+            remember_member(chat.id, update.message.from_user)
+        for user in update.message.new_chat_members or ():
+            remember_member(chat.id, user)
+        if left:
+            forget_member(chat.id, left.id)
+
+async def send_mentions(bot, chat_id, people, header):
+    """Рассылает упоминания пачками."""
+    for start in range(0, len(people), MENTIONS_PER_MESSAGE):
+        if start:
+            await asyncio.sleep(MENTION_DELAY)
+        text = header + ", ".join(
+            f'<a href="tg://user?id={user_id}">{html.escape(name or "участник")}</a>'
+            for user_id, name in people[start:start + MENTIONS_PER_MESSAGE]
+        )
+        for _ in range(3):
+            try:
+                await bot.send_message(chat_id, text, parse_mode=ParseMode.HTML)
+                break
+            except RetryAfter as e:
+                await asyncio.sleep(float(e.retry_after) + 1)
+            except TelegramError as e:
+                logger.error(f"Ошибка переклички: {e}")
+                break
+
+async def all_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/all [текст] - упоминает всех известных участников чата. Только админы и владелец."""
+    message, chat = update.effective_message, update.effective_chat
+    if not await is_staff(update.effective_user):
+        return
+    if chat.id not in CHAT_IDS:
+        await message.reply_text("Эта команда работает только в чате.")
+        return
+    tasks = context.bot_data.setdefault("mention_tasks", {})
+    if chat.id in tasks and not tasks[chat.id].done():
+        await message.reply_text("Перекличка уже идёт. Остановить: /stopall")
+        return
+
+    for admin in await context.bot.get_chat_administrators(chat.id):
+        remember_member(chat.id, admin.user)
+    banned = context.bot_data.get("banned", {})
+    people = [
+        row for row in db_query('SELECT user_id, name FROM chat_members WHERE chat_id = ?', (chat.id,))
+        if row[0] not in banned and row[0] != update.effective_user.id
+    ]
+    if not people:
+        await message.reply_text("Пока некого звать: я запоминаю тех, кто пишет в чат или вступает в него.")
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    note = html.escape(parts[1][:500]) if len(parts) > 1 else "Перекличка!"
+    # Отдельной задачей, чтобы бот не зависал на время рассылки
+    tasks[chat.id] = asyncio.create_task(send_mentions(context.bot, chat.id, people, f"📢 {note}\n"))
+
+async def stopall_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_staff(update.effective_user):
+        return
+    task = context.bot_data.get("mention_tasks", {}).get(update.effective_chat.id)
+    if task and not task.done():
+        task.cancel()
+        await update.effective_message.reply_text("Перекличка остановлена.")
+    else:
+        await update.effective_message.reply_text("Перекличка сейчас не идёт.")
+
+async def setgif_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/setgif mute|ban|welcome ответом на гифку. Только владелец."""
+    user, message = update.effective_user, update.effective_message
+    if not user or user.id != OWNER_ID:
+        return
+    kind = context.args[0].lower() if context.args else ""
+    replied = message.reply_to_message
+    if kind not in GIF_KINDS or not replied or not replied.animation:
+        await message.reply_text("Ответь на гифку командой: /setgif mute, /setgif ban или /setgif welcome")
+        return
+    db_query('INSERT OR REPLACE INTO gifs VALUES (?, ?)', (kind, replied.animation.file_id))
+    await message.reply_text(f"✅ Гифка сохранена: {GIF_KINDS[kind]}")
+
 async def rules_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Правила чата. Отвечает только админам и владельцу, остальным молчит."""
-    user = update.effective_user
-    if not user or (user.id != OWNER_ID and not await is_admin(user.id)):
+    if not await is_staff(update.effective_user):
         return
     await update.effective_message.reply_text(RULES_MESSAGE)
 
@@ -1268,7 +1415,11 @@ if __name__ == "__main__":
         .build()
     
     app.add_handler(CommandHandler("ping", ping_command))
+    app.add_handler(TypeHandler(Update, track_members), group=-1)
     app.add_handler(CommandHandler("rule34", rules_command))
+    app.add_handler(CommandHandler("all", all_command))
+    app.add_handler(CommandHandler("stopall", stopall_command))
+    app.add_handler(CommandHandler("setgif", setgif_command))
     app.add_handler(CommandHandler("mute", mute_user))
     app.add_handler(CommandHandler("unmute", unmute_user))
     app.add_handler(CommandHandler("ban", ban_user))
@@ -1283,4 +1434,5 @@ if __name__ == "__main__":
     app.add_handler(CallbackQueryHandler(handle_request_button, pattern="^req_"))
     app.add_error_handler(error_handler)
     
-    app.run_polling()
+    # chat_member (входы и выходы) Telegram присылает, только если его запросить
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
