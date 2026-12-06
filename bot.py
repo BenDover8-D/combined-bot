@@ -45,6 +45,7 @@ PAY_YOOMONEY = require_env("PAY_YOOMONEY")
 PAY_VISA_DONATE = require_env("PAY_VISA_DONATE")
 PAY_VISA_PRICE = require_env("PAY_VISA_PRICE")
 PAY_USDT = require_env("PAY_USDT")
+PAY_CRYPTO = "https://nowpayments.io/donation/BenDover_kys"  # публичная ссылка
 
 # Гифки задаются командой /setgif и хранятся в базе: file_id у каждого бота свои
 GIF_KINDS = {"mute": "мут", "ban": "бан", "welcome": "приветствие"}
@@ -89,7 +90,7 @@ PRICE_LIST = f"""💳 <b>Прайс-лист:</b>
 📌 МИР: {PAY_MIR}
 📌 Юмани: {PAY_YOOMONEY}
 📌 VISA: {PAY_VISA_PRICE}
-📌 USDT(trc20): {PAY_USDT}
+📌 CRYPTO: {PAY_CRYPTO}
 
 После оплаты отправьте команду /check"""
 
