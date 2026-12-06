@@ -1,0 +1,1270 @@
+from telegram import Update, User
+from telegram.ext import ApplicationBuilder, Application, CommandHandler, MessageHandler, ContextTypes, filters, CallbackQueryHandler
+from telegram.constants import ParseMode
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+import time
+import logging
+import sqlite3
+import os
+import asyncio
+import re
+import aiohttp
+
+# Настройка логгирования
+logging.basicConfig(
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    level=os.environ.get("LOG_LEVEL") or "INFO"
+)
+# httpx на уровне INFO пишет в лог адреса запросов вместе с токеном бота
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logger = logging.getLogger(__name__)
+
+# Конфигурация
+def require_env(name: str) -> str:
+    """Читает обязательную настройку из переменной окружения."""
+    value = os.environ.get(name, "").strip()
+    if not value:
+        raise SystemExit(f"Не задана переменная окружения {name} (см. README.md)")
+    return value
+
+TOKEN = require_env("BOT_TOKEN")
+OWNER_ID = int(require_env("OWNER_ID"))  # только этому пользователю отвечает /ping
+DB_PATH = os.environ.get("DB_PATH") or "mute_bot.db"
+START_TIME = time.monotonic()
+ADMIN_IDS = {int(x) for x in require_env("ADMIN_IDS").split(",")}
+CHANNEL_ID = int(require_env("CHANNEL_ID"))
+CHAT_IDS = [int(x) for x in require_env("CHAT_IDS").split(",")]
+CHAT_ID = CHAT_IDS[0]
+BOT_ID = 7826880140
+
+# Реквизиты
+PAY_MIR = require_env("PAY_MIR")
+PAY_YOOMONEY = require_env("PAY_YOOMONEY")
+PAY_VISA_DONATE = require_env("PAY_VISA_DONATE")
+PAY_VISA_PRICE = require_env("PAY_VISA_PRICE")
+PAY_USDT = require_env("PAY_USDT")
+
+# ID гифок
+MUTE_GIF_ID = "CgACAgQAAxkBAAEe9L1opIRVSivzWpTcb4GJUwNdJfc_NwACugQAAk4i_VB6WLuDDtMBGTYE"
+BAN_GIF_ID = "CgACAgIAAxkBAAEe8jNoo2UEJrb7WnX6fn8lUYfnrnUqhQACskIAApVeiUnD6cEHheS4nTYE"
+WELCOME_GIF = "CgACAgIAAxkBAAEfNVRov657l46rPL6k2LpspV3k3ba0ggACBCIAApi24UiF1hB9lcBQ7zYE"
+
+WELCOME_MESSAGE = (
+    "Правила чата:\n"
+ 
+)
+
+DONATE_MESSAGE = (
+   "Реквизиты для доната:\n\n"
+  f"МИР: {PAY_MIR} \n"
+   f"Юмани: {PAY_YOOMONEY} \n"
+    f"Visa: {PAY_VISA_DONATE} \n"
+f"USDT(trc20): {PAY_USDT} \n"
+)
+
+PRICE_LIST = f"""💳 <b>Прайс-лист:</b>
+• Размут — 150₽ ($2)
+• Разбан в чате/канале — 500₽ ($7)
+• Полный разбан — 800₽ ($11)
+• Сигна — 500₽ ($7)
+• Префка — 1000₽ ($13)
+• Приватка — 1500₽ ($20)
+
+<b>Реквизиты для оплаты:</b>
+📌 МИР: {PAY_MIR}
+📌 Юмани: {PAY_YOOMONEY}
+📌 VISA: {PAY_VISA_PRICE}
+📌 USDT(trc20): {PAY_USDT}
+
+После оплаты отправьте команду /check"""
+
+# Инициализация БД
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS muted_users (
+        user_id INTEGER PRIMARY KEY,
+        last_notification_time REAL,
+        username TEXT,
+        chat_id INTEGER
+    )''')
+    
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS banned_users (
+        user_id INTEGER PRIMARY KEY,
+        username TEXT,
+        banned_in_chat INTEGER DEFAULT 0,
+        banned_in_channel INTEGER DEFAULT 0
+    )''')
+    
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS unban_requests (
+        user_id INTEGER PRIMARY KEY,
+        request_time REAL,
+        unpaid_count INTEGER DEFAULT 0
+    )''')
+    
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS request_history (
+        request_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER,
+        admin_id INTEGER,
+        action TEXT,
+        timestamp REAL
+    )''')
+    
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS username_cache (
+        username TEXT PRIMARY KEY,
+        user_id INTEGER,
+        last_updated REAL
+    )''')
+    
+    conn.commit()
+    conn.close()
+
+def upgrade_db():
+    """Обновляет структуру БД, добавляя недостающие колонки"""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    
+    try:
+        # Проверяем существование колонки unpaid_count
+        cursor.execute("PRAGMA table_info(unban_requests)")
+        columns = [column[1] for column in cursor.fetchall()]
+        
+        if 'unpaid_count' not in columns:
+            cursor.execute('ALTER TABLE unban_requests ADD COLUMN unpaid_count INTEGER DEFAULT 0')
+            logger.info("Добавлена колонка unpaid_count в unban_requests")
+        
+        # Проверяем существование таблицы request_history
+        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='request_history'")
+        if not cursor.fetchone():
+            cursor.execute('''
+            CREATE TABLE request_history (
+                request_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                admin_id INTEGER,
+                action TEXT,
+                timestamp REAL
+            )''')
+            logger.info("Создана таблица request_history")
+        
+        # Проверяем существование таблицы username_cache
+        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='username_cache'")
+        if not cursor.fetchone():
+            cursor.execute('''
+            CREATE TABLE username_cache (
+                username TEXT PRIMARY KEY,
+                user_id INTEGER,
+                last_updated REAL
+            )''')
+            logger.info("Создана таблица username_cache")
+        
+        conn.commit()
+        
+    except Exception as e:
+        logger.error(f"Ошибка обновления БД: {e}")
+    finally:
+        conn.close()
+
+async def check_user_exists(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """
+    Проверяет существование пользователя через несколько методов
+    Возвращает True если пользователь существует, False если удален/не существует
+    """
+    try:
+        # Метод 1: Пробуем получить информацию о пользователе через get_chat
+        try:
+            user_chat = await context.bot.get_chat(user_id)
+            
+            # Проверяем основные признаки удаленного аккаунта
+            if hasattr(user_chat, 'is_deleted') and user_chat.is_deleted:
+                return False
+                
+            # Отсутствие username - не признак удаления: иначе при каждом
+            # перезапуске слетали бы муты и баны у людей без username
+            if user_chat.username and user_chat.username.lower() in ['deleted', 'deletedaccount']:
+                return False
+            
+            # Проверяем first_name - у удаленных аккаунтов может быть пустое имя
+            if hasattr(user_chat, 'first_name') and (user_chat.first_name is None or user_chat.first_name == ''):
+                return False
+                
+        except Exception as e:
+            # Если не получилось через get_chat, пробуем другой метод
+            pass
+        
+        # Метод 2: Пробуем получить как участника хотя бы одного чата
+        found_in_chat = False
+        for cid in CHAT_IDS:
+            try:
+                chat_member = await context.bot.get_chat_member(cid, user_id)
+                if hasattr(chat_member.user, 'is_deleted') and chat_member.user.is_deleted:
+                    return False
+                user = chat_member.user
+                if user.username is None or user.username == '':
+                    if user.first_name is None or user.first_name == '':
+                        return False
+                found_in_chat = True
+                break
+            except Exception as e:
+                error_msg = str(e).lower()
+                if any(phrase in error_msg for phrase in ["user not found", "chat not found", "bot was kicked"]):
+                    continue
+        
+        return True
+        
+    except Exception as e:
+        logger.error(f"Ошибка проверки пользователя {user_id}: {e}")
+        # В случае ошибки считаем что пользователь существует (безопасный вариант)
+        return True
+
+async def load_data(context: ContextTypes.DEFAULT_TYPE):
+    data = {"muted": {}, "banned": {}, "requests": {}, "username_cache": {}}
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    
+    try:
+        # Загружаем замьюченных пользователей с проверкой аккаунтов
+        cursor.execute('SELECT user_id, last_notification_time, username, chat_id FROM muted_users')
+        muted_to_remove = []
+        
+        for row in cursor.fetchall():
+            user_id, last_notification, username, chat_id = row
+            username = username or f"id:{user_id}"
+            
+            # Проверяем существование аккаунта
+            if not await check_user_exists(user_id, context):
+                muted_to_remove.append(user_id)
+                logger.info(f"Удален мут для несуществующего аккаунта: {username}")
+                continue
+                
+            data["muted"][user_id] = {
+                "last_notification": last_notification or 0,
+                "username": username,
+                "chat_id": chat_id or CHAT_ID
+            }
+        
+        # Удаляем несуществующих пользователей из БД
+        for user_id in muted_to_remove:
+            cursor.execute('DELETE FROM muted_users WHERE user_id = ?', (user_id,))
+        
+        # Загружаем забаненных пользователей с проверкой аккаунтов
+        cursor.execute('SELECT user_id, username, banned_in_chat, banned_in_channel FROM banned_users')
+        banned_to_remove = []
+        
+        for row in cursor.fetchall():
+            user_id, username, db_chat_ban, db_channel_ban = row
+            username = username or f"id:{user_id}"
+            
+            # Проверяем существование аккаунта
+            if not await check_user_exists(user_id, context):
+                banned_to_remove.append(user_id)
+                logger.info(f"Удален бан для несуществующего аккаунта: {username}")
+                continue
+                
+            try:
+                # Проверяем актуальный статус бана (хотя бы в одном из чатов)
+                real_chat_ban = False
+                for cid in CHAT_IDS:
+                    try:
+                        m = await context.bot.get_chat_member(cid, user_id)
+                        if m.status == "kicked":
+                            real_chat_ban = True
+                            break
+                    except Exception:
+                        pass
+                channel_member = await context.bot.get_chat_member(CHANNEL_ID, user_id)
+                real_channel_ban = channel_member.status == "kicked"
+                
+                if db_chat_ban != real_chat_ban or db_channel_ban != real_channel_ban:
+                    cursor.execute('''
+                    UPDATE banned_users 
+                    SET banned_in_chat = ?, banned_in_channel = ?
+                    WHERE user_id = ?
+                    ''', (1 if real_chat_ban else 0, 1 if real_channel_ban else 0, user_id))
+                    conn.commit()
+                
+                if real_chat_ban or real_channel_ban:
+                    data["banned"][user_id] = {
+                        "username": username,
+                        "banned_in_chat": real_chat_ban,
+                        "banned_in_channel": real_channel_ban
+                    }
+                else:
+                    cursor.execute('DELETE FROM banned_users WHERE user_id = ?', (user_id,))
+                    conn.commit()
+                    
+            except Exception as e:
+                if "user not found" in str(e).lower() or "user not participant" in str(e).lower():
+                    banned_to_remove.append(user_id)
+                    logger.info(f"Удален бан для несуществующего пользователя: {username}")
+                else:
+                    if db_chat_ban or db_channel_ban:
+                        data["banned"][user_id] = {
+                            "username": username,
+                            "banned_in_chat": bool(db_chat_ban),
+                            "banned_in_channel": bool(db_channel_ban)
+                        }
+        
+        # Удаляем несуществующих пользователей из БД
+        for user_id in banned_to_remove:
+            cursor.execute('DELETE FROM banned_users WHERE user_id = ?', (user_id,))
+        
+        # Загружаем запросы на разбан
+        cursor.execute('SELECT user_id, request_time, unpaid_count FROM unban_requests')
+        for row in cursor.fetchall():
+            user_id, request_time, unpaid_count = row
+            data["requests"][user_id] = {
+                "time": request_time or 0,
+                "unpaid_count": unpaid_count or 0
+            }
+        
+        # Загружаем кэш username
+        cursor.execute('SELECT username, user_id FROM username_cache')
+        for row in cursor.fetchall():
+            username, user_id = row
+            # Проверяем существование пользователя перед добавлением в кэш
+            if await check_user_exists(user_id, context):
+                data["username_cache"][username.lower()] = user_id
+            else:
+                # Удаляем несуществующих из кэша
+                cursor.execute('DELETE FROM username_cache WHERE username = ?', (username,))
+        
+        conn.commit()
+        logger.info(f"Загружено: {len(data['muted'])} мутов, {len(data['banned'])} банов")
+        
+    except Exception as e:
+        logger.error(f"Ошибка загрузки данных: {e}")
+    finally:
+        conn.close()
+    
+    return data
+
+init_db()  # создаёт только недостающие таблицы
+upgrade_db()
+
+def save_mute(user_id, username, chat_id, last_notification=0):
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        cursor = conn.cursor()
+        cursor.execute('''
+        INSERT OR REPLACE INTO muted_users VALUES (?, ?, ?, ?)
+        ''', (user_id, last_notification, username, chat_id))
+        conn.commit()
+    except Exception as e:
+        logger.error(f"Ошибка сохранения мута для {user_id}: {e}")
+    finally:
+        conn.close()
+
+def remove_mute(user_id):
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        cursor = conn.cursor()
+        cursor.execute('DELETE FROM muted_users WHERE user_id = ?', (user_id,))
+        conn.commit()
+    except Exception as e:
+        logger.error(f"Ошибка удаления мута для {user_id}: {e}")
+    finally:
+        conn.close()
+
+def save_ban(user_id, username, banned_in_chat=False, banned_in_channel=False):
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        cursor = conn.cursor()
+        cursor.execute('''
+        INSERT OR REPLACE INTO banned_users (user_id, username, banned_in_chat, banned_in_channel)
+        VALUES (?, ?, ?, ?)
+        ''', (user_id, username, 1 if banned_in_chat else 0, 1 if banned_in_channel else 0))
+        conn.commit()
+    except Exception as e:
+        logger.error(f"Ошибка сохранения бана для {user_id}: {e}")
+    finally:
+        conn.close()
+
+def remove_ban(user_id):
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        cursor = conn.cursor()
+        cursor.execute('DELETE FROM banned_users WHERE user_id = ?', (user_id,))
+        conn.commit()
+    except Exception as e:
+        logger.error(f"Ошибка удаления бана для {user_id}: {e}")
+    finally:
+        conn.close()
+
+def save_request(user_id, request_time, unpaid_count=0):
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        cursor = conn.cursor()
+        cursor.execute('''
+        INSERT OR REPLACE INTO unban_requests VALUES (?, ?, ?)
+        ''', (user_id, request_time, unpaid_count))
+        conn.commit()
+    except Exception as e:
+        logger.error(f"Ошибка сохранения запроса для {user_id}: {e}")
+    finally:
+        conn.close()
+
+def get_unpaid_count(user_id):
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    try:
+        cursor.execute('SELECT unpaid_count FROM unban_requests WHERE user_id = ?', (user_id,))
+        result = cursor.fetchone()
+        return result[0] if result else 0
+    except sqlite3.OperationalError:
+        return 0
+    finally:
+        conn.close()
+
+def update_unpaid_count(user_id, count):
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    try:
+        cursor.execute('UPDATE unban_requests SET unpaid_count = ? WHERE user_id = ?', (count, user_id))
+        conn.commit()
+    except sqlite3.OperationalError:
+        cursor.execute('INSERT OR REPLACE INTO unban_requests (user_id, unpaid_count) VALUES (?, ?)', (user_id, count))
+        conn.commit()
+    finally:
+        conn.close()
+
+def save_request_history(user_id, admin_id, action):
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    try:
+        cursor.execute('''
+        INSERT INTO request_history (user_id, admin_id, action, timestamp)
+        VALUES (?, ?, ?, ?)
+        ''', (user_id, admin_id, action, time.time()))
+        conn.commit()
+    except Exception as e:
+        logger.error(f"Ошибка сохранения истории: {e}")
+    finally:
+        conn.close()
+
+def save_username_cache(username, user_id):
+    """Сохраняет соответствие username -> user_id в БД"""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    try:
+        cursor.execute('''
+        INSERT OR REPLACE INTO username_cache (username, user_id, last_updated)
+        VALUES (?, ?, ?)
+        ''', (username.lower(), user_id, time.time()))
+        conn.commit()
+    except Exception as e:
+        logger.error(f"Ошибка сохранения кэша username: {e}")
+    finally:
+        conn.close()
+
+def get_username_cache(username):
+    """Получает user_id из кэша по username"""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    try:
+        cursor.execute('SELECT user_id FROM username_cache WHERE username = ?', (username.lower(),))
+        result = cursor.fetchone()
+        return result[0] if result else None
+    except Exception as e:
+        logger.error(f"Ошибка получения кэша username: {e}")
+        return None
+    finally:
+        conn.close()
+
+async def is_admin(user_id: int) -> bool:
+    return user_id in ADMIN_IDS
+
+async def is_self_action(user_id: int, target_id: int) -> bool:
+    return user_id == target_id
+
+async def is_bot(target_id: int) -> bool:
+    return target_id == BOT_ID
+
+async def get_target(update: Update):
+    return update.message.reply_to_message.from_user if update.message.reply_to_message else None
+
+async def get_user_id_by_username(username: str):
+    """Получает ID пользователя по username через прямой запрос к Telegram API"""
+    try:
+        # Используем метод getChat для получения информации о пользователе
+        url = f"https://api.telegram.org/bot{TOKEN}/getChat"
+        data = {"chat_id": f"@{username}"}
+        
+        async with aiohttp.ClientSession() as session:
+            async with session.post(url, json=data) as response:
+                result = await response.json()
+                
+                if result.get('ok'):
+                    user_info = result['result']
+                    if 'id' in user_info:
+                        user_id = user_info['id']
+                        logger.info(f"Найден пользователь @{username} с ID: {user_id}")
+                        return user_id
+                
+                logger.warning(f"Пользователь @{username} не найден через API")
+                return None
+                
+    except Exception as e:
+        logger.error(f"Ошибка получения ID пользователя @{username}: {e}")
+        return None
+
+async def get_target_from_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Получает пользователя из текста команды (username или ID)"""
+    text = update.message.text.strip().split()
+    if len(text) < 2:
+        await update.message.reply_text("❌ Укажите @username или user_id после команды!")
+        return None
+    
+    target_arg = text[1]
+    
+    # Если передан числовой ID
+    if target_arg.isdigit():
+        user_id = int(target_arg)
+        for cid in CHAT_IDS:
+            try:
+                chat_member = await context.bot.get_chat_member(cid, user_id)
+                await update.message.reply_text(f"✅ Найден пользователь по ID: {user_id}")
+                return chat_member.user
+            except Exception:
+                pass
+        logger.error(f"Ошибка поиска пользователя по ID {user_id}: не найден ни в одном чате")
+        await update.message.reply_text(f"❌ Пользователь с ID {user_id} не найден в чатах!")
+        return None
+    
+    # Если передан username (с @ или без)
+    if target_arg.startswith('@'):
+        target_arg = target_arg[1:]
+    
+    if not target_arg:
+        await update.message.reply_text("❌ Укажите @username после команды!")
+        return None
+    
+    # Сначала проверяем кэш
+    cached_user_id = get_username_cache(target_arg)
+    if cached_user_id:
+        for cid in CHAT_IDS:
+            try:
+                chat_member = await context.bot.get_chat_member(cid, cached_user_id)
+                await update.message.reply_text(f"✅ Найден пользователь @{target_arg} (ID: {cached_user_id}) из кэша")
+                return chat_member.user
+            except Exception:
+                pass
+        logger.error(f"Ошибка поиска пользователя по кэшированному ID {cached_user_id}: не в чатах")
+    
+    # Пытаемся получить ID через Telegram API
+    await update.message.reply_text(f"🔍 Ищу пользователя @{target_arg} через Telegram API...")
+    user_id = await get_user_id_by_username(target_arg)
+    
+    if user_id:
+        for cid in CHAT_IDS:
+            try:
+                chat_member = await context.bot.get_chat_member(cid, user_id)
+                await update.message.reply_text(f"✅ Найден пользователь @{target_arg} (ID: {user_id})")
+                save_username_cache(target_arg, user_id)
+                if 'username_cache' in context.bot_data:
+                    context.bot_data['username_cache'][target_arg.lower()] = user_id
+                return chat_member.user
+            except Exception:
+                pass
+        logger.error(f"Пользователь @{target_arg} найден через API, но не в чатах")
+        await update.message.reply_text(f"❌ Пользователь @{target_arg} найден, но его нет ни в одном чате!")
+        return None
+    
+    # Если не нашли через API, ищем в истории сообщений
+    await update.message.reply_text(f"🔍 Ищу @{target_arg} в истории сообщений...")
+    try:
+        async for message in context.bot.get_chat_history(chat_id=update.effective_chat.id, limit=100):
+            if message.from_user and message.from_user.username:
+                if message.from_user.username.lower() == target_arg.lower():
+                    user_id = message.from_user.id
+                    await update.message.reply_text(f"✅ Найден пользователь @{target_arg} (ID: {user_id}) в истории")
+                    
+                    # Сохраняем в кэш
+                    save_username_cache(target_arg, user_id)
+                    if 'username_cache' in context.bot_data:
+                        context.bot_data['username_cache'][target_arg.lower()] = user_id
+                        
+                    return message.from_user
+    except Exception as e:
+        logger.error(f"Ошибка поиска в истории: {e}")
+    
+    # Если не нашли, предлагаем альтернативы
+    await update.message.reply_text(
+        f"❌ Пользователь @{target_arg} не найден.\n\n"
+        "Попробуйте:\n"
+        "• Ответить на сообщение пользователя\n"
+        "• Использовать user_id вместо username\n"
+        "• Убедиться, что username правильный"
+    )
+    return None
+
+async def validate_target(update: Update, target) -> bool:
+    if not target:
+        await update.message.reply_text("❌ Ответьте на сообщение пользователя или укажите @username/user_id!")
+        return False
+    
+    if await is_self_action(update.effective_user.id, target.id):
+        await update.message.reply_text("❌ Нельзя выполнять действия над собой!")
+        return False
+    
+    if await is_bot(target.id):
+        await update.message.reply_text("❌ Нельзя выполнять действия с ботом!")
+        return False
+    
+    if await is_admin(target.id):
+        await update.message.reply_text("❌ Нельзя выполнять действия с администратором!")
+        return False
+    
+    return True
+
+async def mute_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_admin(update.effective_user.id):
+        await update.message.delete()
+        return
+
+    # Пытаемся получить цель из reply сообщения
+    target = await get_target(update)
+    
+    # Если нет reply, пытаемся получить из текста команды
+    if not target:
+        target = await get_target_from_text(update, context)
+    
+    if not target:
+        return
+
+    if not await validate_target(update, target):
+        return
+
+    username = f"@{target.username}" if target.username else f"id:{target.id}"
+    context.bot_data.setdefault("muted", {})[target.id] = {
+        "last_notification": 0,
+        "username": username,
+        "chat_id": update.effective_chat.id
+    }
+    save_mute(target.id, username, update.effective_chat.id, 0)
+    
+    # Сохраняем в кэш если есть username
+    if target.username:
+        save_username_cache(target.username, target.id)
+        if 'username_cache' in context.bot_data:
+            context.bot_data['username_cache'][target.username.lower()] = target.id
+    
+    try:
+        await context.bot.send_animation(
+            chat_id=update.effective_chat.id,
+            animation=MUTE_GIF_ID,
+            caption=f"🔇 {username} получил мут!"
+        )
+    except Exception as e:
+        logger.error(f"Ошибка отправки гифки мута: {e}")
+        await update.message.reply_text(f"🔇 {username} получил мут!")
+
+async def unmute_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_admin(update.effective_user.id):
+        await update.message.delete()
+        return
+
+    target = await get_target(update)
+    if not target:
+        target = await get_target_from_text(update, context)
+    
+    if not target:
+        return
+
+    if not await validate_target(update, target):
+        return
+
+    muted_users = context.bot_data.get("muted", {})
+    if target.id in muted_users:
+        username = muted_users[target.id]["username"]
+        del muted_users[target.id]
+        remove_mute(target.id)
+        await update.message.reply_text(f"✅ {username} размучен!")
+    else:
+        await update.message.reply_text("ℹ Этот пользователь не замьючен")
+
+async def ban_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_admin(update.effective_user.id):
+        await update.message.delete()
+        return
+
+    target = await get_target(update)
+    if not target:
+        target = await get_target_from_text(update, context)
+    
+    if not target:
+        return
+
+    if not await validate_target(update, target):
+        return
+
+    username = f"@{target.username}" if target.username else f"id:{target.id}"
+    
+    banned_in_chat = False
+    for cid in CHAT_IDS:
+        try:
+            await context.bot.ban_chat_member(cid, target.id)
+            banned_in_chat = True
+        except Exception as e:
+            logger.error(f"Ошибка бана в чате {cid}: {e}")
+
+    try:
+        await context.bot.ban_chat_member(CHANNEL_ID, target.id)
+        banned_in_channel = True
+    except Exception as e:
+        logger.error(f"Ошибка бана в канале: {e}")
+        banned_in_channel = False
+    
+    context.bot_data.setdefault("banned", {})[target.id] = {
+        "username": username,
+        "banned_in_chat": banned_in_chat,
+        "banned_in_channel": banned_in_channel
+    }
+    save_ban(target.id, username, banned_in_chat, banned_in_channel)
+    
+    if target.id in context.bot_data.get("muted", {}):
+        del context.bot_data["muted"][target.id]
+        remove_mute(target.id)
+    
+    # Сохраняем в кэш если есть username
+    if target.username:
+        save_username_cache(target.username, target.id)
+        if 'username_cache' in context.bot_data:
+            context.bot_data['username_cache'][target.username.lower()] = target.id
+    
+    try:
+        await context.bot.send_animation(
+            chat_id=update.effective_chat.id,
+            animation=BAN_GIF_ID,
+            caption=f"👋 {username} получил бан!"
+        )
+    except Exception as e:
+        logger.error(f"Ошибка отправки гифки бана: {e}")
+        await update.message.reply_text(f"👋 {username} получил бан!")
+
+async def unban_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_admin(update.effective_user.id):
+        await update.message.delete()
+        return
+
+    target = await get_target(update)
+    if not target:
+        target = await get_target_from_text(update, context)
+    
+    if not target:
+        await update.message.reply_text("❌ Ответьте на сообщение пользователя или укажите @username/user_id!")
+        return
+
+    banned_users = context.bot_data.get("banned", {})
+    if target.id not in banned_users:
+        await update.message.reply_text("ℹ Этот пользователь не забанен")
+        return
+
+    username = banned_users[target.id]["username"]
+    
+    if banned_users[target.id]["banned_in_chat"]:
+        for cid in CHAT_IDS:
+            try:
+                await context.bot.unban_chat_member(cid, target.id)
+            except Exception as e:
+                logger.error(f"Ошибка разбана в чате {cid}: {e}")
+    
+    if banned_users[target.id]["banned_in_channel"]:
+        try:
+            await context.bot.unban_chat_member(CHANNEL_ID, target.id)
+        except Exception as e:
+            logger.error(f"Ошибка разбана в канале: {e}")
+    
+    del banned_users[target.id]
+    remove_ban(target.id)
+    
+    await update.message.reply_text(f"✅ {username} разбанен!")
+
+async def list_banned(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_admin(update.effective_user.id):
+        await update.message.delete()
+        return
+
+    try:
+        banned_users = context.bot_data.get("banned", {})
+        muted_users = context.bot_data.get("muted", {})
+        
+        if not banned_users and not muted_users:
+            await update.message.reply_text("ℹ Нет пользователей в списках")
+            return
+        
+        # Отправляем отдельные сообщения для забаненных и замьюченных
+        if banned_users:
+            message = ["🚷 <b>Забаненные пользователи</b>:\n"]
+            for user_id, data in banned_users.items():
+                chat_status = "✅" if data["banned_in_chat"] else "❌"
+                channel_status = "✅" if data["banned_in_channel"] else "❌"
+                # Сокращаем "чат" до "ч", "канал" до "к" и добавляем user_id
+                message.append(f"• {data['username']} (ID: {user_id}) - ч: {chat_status}, к: {channel_status}")
+            
+            # Разбиваем на части если сообщение слишком длинное
+            full_message = "\n".join(message)
+            if len(full_message) > 4000:
+                # Разбиваем на части по 4000 символов
+                for i in range(0, len(full_message), 4000):
+                    part = full_message[i:i+4000]
+                    await update.message.reply_text(part, parse_mode=ParseMode.HTML)
+            else:
+                await update.message.reply_text(full_message, parse_mode=ParseMode.HTML)
+        
+        if muted_users:
+            message = ["🔇 <b>Замьюченные пользователи</b>:\n"]
+            for user_id, data in muted_users.items():
+                message.append(f"• {data['username']} (ID: {user_id})")
+            
+            full_message = "\n".join(message)
+            if len(full_message) > 4000:
+                for i in range(0, len(full_message), 4000):
+                    part = full_message[i:i+4000]
+                    await update.message.reply_text(part, parse_mode=ParseMode.HTML)
+            else:
+                await update.message.reply_text(full_message, parse_mode=ParseMode.HTML)
+                
+    except Exception as e:
+        logger.error(f"Ошибка списка: {e}")
+        await update.message.reply_text("❌ Ошибка формирования списка")
+
+async def price_info(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_admin(update.effective_user.id):
+        await update.message.delete()
+        return
+    await update.message.reply_text(PRICE_LIST, parse_mode=ParseMode.HTML)
+
+async def handle_request_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    
+    if not await is_admin(query.from_user.id):
+        await query.message.reply_text("❌ Только администраторы могут обрабатывать запросы!")
+        return
+    
+    data = query.data.split('_')
+    action = data[1]
+    user_id = int(data[2])
+    username = data[3] if len(data) > 3 else f"id:{user_id}"
+    
+    admin_username = f"@{query.from_user.username}" if query.from_user.username else f"id:{query.from_user.id}"
+    
+    # Сохраняем историю действия
+    save_request_history(user_id, query.from_user.id, action)
+    
+    # Текст для обновленного сообщения
+    updated_text = ""
+    
+    if action == "paid":
+        # Размучиваем/разбаниваем пользователя
+        if user_id in context.bot_data.get("muted", {}):
+            del context.bot_data["muted"][user_id]
+            remove_mute(user_id)
+        
+        if user_id in context.bot_data.get("banned", {}):
+            banned_data = context.bot_data["banned"][user_id]
+            if banned_data["banned_in_chat"]:
+                for cid in CHAT_IDS:
+                    try:
+                        await context.bot.unban_chat_member(cid, user_id)
+                    except Exception as e:
+                        logger.error(f"Ошибка разбана в чате {cid}: {e}")
+            
+            if banned_data["banned_in_channel"]:
+                try:
+                    await context.bot.unban_chat_member(CHANNEL_ID, user_id)
+                except Exception as e:
+                    logger.error(f"Ошибка разбана в канале: {e}")
+            
+            del context.bot_data["banned"][user_id]
+            remove_ban(user_id)
+        
+        updated_text = (
+            f"✅ <b>Запрос обработан</b>\n\n"
+            f"👤 Пользователь: {username}\n"
+            f"🆔 ID: {user_id}\n"
+            f"👮 Админ: {admin_username}\n"
+            f"📝 Действие: <b>Оплачено ✅</b>\n"
+            f"🔓 Результат: Пользователь разблокирован"
+        )
+        
+        # Уведомляем пользователя
+        try:
+            await context.bot.send_message(
+                chat_id=user_id,
+                text="✅ Ваша оплата подтверждена! Вы были разблокированы."
+            )
+        except Exception as e:
+            logger.error(f"Не удалось уведомить пользователя: {e}")
+    
+    elif action == "unpaid":
+        # Увеличиваем счетчик неоплат
+        unpaid_count = get_unpaid_count(user_id) + 1
+        update_unpaid_count(user_id, unpaid_count)
+        
+        updated_text = (
+            f"❌ <b>Запрос обработан</b>\n\n"
+            f"👤 Пользователь: {username}\n"
+            f"🆔 ID: {user_id}\n"
+            f"👮 Админ: {admin_username}\n"
+            f"📝 Действие: <b>Не оплачено ❌</b>\n"
+            f"📊 Счетчик неоплат: {unpaid_count}/3"
+        )
+        
+        # Если 3 неоплаты - бан
+        if unpaid_count >= 3:
+            try:
+                for cid in CHAT_IDS:
+                    await context.bot.ban_chat_member(cid, user_id)
+                save_ban(user_id, username, True, False)
+                context.bot_data.setdefault("banned", {})[user_id] = {
+                    "username": username,
+                    "banned_in_chat": True,
+                    "banned_in_channel": False
+                }
+                
+                updated_text += f"\n\n⚠️ <b>Пользователь забанен за 3 неоплаты!</b>"
+                
+                # Уведомляем пользователя
+                try:
+                    await context.bot.send_message(
+                        chat_id=user_id,
+                        text="❌ Вы получили бан в чате за многократные неоплаченные запросы."
+                    )
+                except Exception as e:
+                    logger.error(f"Не удалось уведомить пользователя: {e}")
+                    
+            except Exception as e:
+                logger.error(f"Ошибка бана за неоплаты: {e}")
+                updated_text += f"\n\n❌ Ошибка бана: {e}"
+    
+    elif action == "ignore":
+        updated_text = (
+            f"⏸ <b>Запрос обработан</b>\n\n"
+            f"👤 Пользователь: {username}\n"
+            f"🆔 ID: {user_id}\n"
+            f"👮 Админ: {admin_username}\n"
+            f"📝 Действие: <b>Проигнорировано ⏸</b>"
+        )
+    
+    # Обновляем сообщение у того, кто нажал кнопку
+    await query.message.edit_text(
+        updated_text,
+        parse_mode=ParseMode.HTML
+    )
+    
+    # Находим и обновляем исходные сообщения у всех админов
+    request_key = f"request_{user_id}"
+    if request_key in context.bot_data:
+        for admin_id, message_id in context.bot_data[request_key].items():
+            if admin_id != query.from_user.id:  # Не обновляем у того, кто нажал
+                try:
+                    await context.bot.edit_message_text(
+                        chat_id=admin_id,
+                        message_id=message_id,
+                        text=updated_text,
+                        parse_mode=ParseMode.HTML
+                    )
+                except Exception as e:
+                    logger.error(f"Ошибка обновления сообщения у админа {admin_id}: {e}")
+        
+        # Удаляем запись после обработки
+        del context.bot_data[request_key]
+
+async def check_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    
+    if await is_admin(user.id):
+        return
+    
+    if user.id not in context.bot_data.get("banned", {}) and user.id not in context.bot_data.get("muted", {}):
+        await update.message.delete()
+        return
+    
+    current_time = time.time()
+    last_request_data = context.bot_data.get("requests", {}).get(user.id, {})
+    last_request_time = last_request_data.get("time", 0) if isinstance(last_request_data, dict) else last_request_data
+    
+    if current_time - last_request_time < 10800:
+        await update.message.delete()
+        return
+    
+    unpaid_count = get_unpaid_count(user.id)
+    context.bot_data.setdefault("requests", {})[user.id] = {"time": current_time, "unpaid_count": unpaid_count}
+    save_request(user.id, current_time, unpaid_count)
+    username = f"@{user.username}" if user.username else f"id:{user.id}"
+    
+    # Получаем информацию о блокировках
+    ban_info = ""
+    mute_info = ""
+    
+    if user.id in context.bot_data.get("banned", {}):
+        banned_data = context.bot_data["banned"][user.id]
+        chat_status = "✅" if banned_data["banned_in_chat"] else "❌"
+        channel_status = "✅" if banned_data["banned_in_channel"] else "❌"
+        ban_info = f"\n🚫 Бан: чат {chat_status}, канал {channel_status}"
+    
+    if user.id in context.bot_data.get("muted", {}):
+        mute_info = f"\n🔇 Мут: активен"
+    
+    # Отправляем стикер пользователю
+    try:
+        await context.bot.send_sticker(
+            chat_id=update.effective_chat.id,
+            sticker="CAACAgIAAxkBAAEfMi1ovs8n15Q9hf0wdfV4ZeVtKx73AQACin4AArbcyUnl0KE27e9CGTYE"
+        )
+    except Exception as e:
+        logger.error(f"Ошибка отправки стикера: {e}")
+    
+    # Создаем клавиатуру с кнопками для админов
+    keyboard = [
+        [
+            InlineKeyboardButton("paid👍", callback_data=f"req_paid_{user.id}_{username}"),
+            InlineKeyboardButton("unpaid👎", callback_data=f"req_unpaid_{user.id}_{username}"),
+            InlineKeyboardButton("ignore✍️", callback_data=f"req_ignore_{user.id}_{username}")
+        ]
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    
+    # Сохраняем message_id для каждого админа
+    request_key = f"request_{user.id}"
+    context.bot_data[request_key] = {}
+    
+    # Упрощенное сообщение для админов (без прайс-листа)
+    request_message = (
+        f"🔔 <b>Запрос на разблокировку!</b>\n\n"
+        f"👤 Пользователь: {username}\n"
+        f"🆔 ID: {user.id}\n"
+        f"📊 Неоплат: {unpaid_count}/3"
+        f"{ban_info}{mute_info}"
+    )
+    
+    # Отправляем запрос админам с кнопками
+    for admin_id in ADMIN_IDS:
+        try:
+            message = await context.bot.send_message(
+                chat_id=admin_id,
+                text=request_message,
+                parse_mode=ParseMode.HTML,
+                reply_markup=reply_markup
+            )
+            # Сохраняем message_id для каждого админа
+            context.bot_data[request_key][admin_id] = message.message_id
+        except Exception as e:
+            logger.error(f"Ошибка отправки админу: {e}")
+    
+    await update.message.reply_text("✅ Ваш запрос отправлен. Ожидайте проверки.")
+
+async def cleanup_deleted_accounts(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Очистка несуществующих аккаунтов из базы"""
+    if not await is_admin(update.effective_user.id):
+        await update.message.delete()
+        return
+    
+    await update.message.reply_text("🔍 Начинаю очистку несуществующих аккаунтов...")
+    
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    removed_count = 0
+    
+    try:
+        # Проверяем замьюченных пользователей
+        cursor.execute('SELECT user_id, username FROM muted_users')
+        muted_to_remove = []
+        
+        for row in cursor.fetchall():
+            user_id, username = row
+            username = username or f"id:{user_id}"
+            
+            # Проверяем существование аккаунта
+            if not await check_user_exists(user_id, context):
+                muted_to_remove.append(user_id)
+                logger.info(f"Удален мут для несуществующего аккаунта: {username}")
+        
+        # Удаляем несуществующих пользователей из БД
+        for user_id in muted_to_remove:
+            cursor.execute('DELETE FROM muted_users WHERE user_id = ?', (user_id,))
+            if 'muted' in context.bot_data and user_id in context.bot_data['muted']:
+                del context.bot_data['muted'][user_id]
+            removed_count += 1
+        
+        # Проверяем забаненных пользователей
+        cursor.execute('SELECT user_id, username FROM banned_users')
+        banned_to_remove = []
+        
+        for row in cursor.fetchall():
+            user_id, username = row
+            username = username or f"id:{user_id}"
+            
+            # Проверяем существование аккаунта
+            if not await check_user_exists(user_id, context):
+                banned_to_remove.append(user_id)
+                logger.info(f"Удален бан для несуществующего аккаунта: {username}")
+        
+        # Удаляем несуществующих пользователей из БД
+        for user_id in banned_to_remove:
+            cursor.execute('DELETE FROM banned_users WHERE user_id = ?', (user_id,))
+            if 'banned' in context.bot_data and user_id in context.bot_data['banned']:
+                del context.bot_data['banned'][user_id]
+            removed_count += 1
+        
+        # Также очищаем кэш username для несуществующих пользователей
+        cursor.execute('SELECT username, user_id FROM username_cache')
+        cache_to_remove = []
+        
+        for row in cursor.fetchall():
+            username, user_id = row
+            if not await check_user_exists(user_id, context):
+                cache_to_remove.append(username)
+                logger.info(f"Удален кэш для несуществующего аккаунта: @{username}")
+        
+        for username in cache_to_remove:
+            cursor.execute('DELETE FROM username_cache WHERE username = ?', (username,))
+            if 'username_cache' in context.bot_data and username.lower() in context.bot_data['username_cache']:
+                del context.bot_data['username_cache'][username.lower()]
+        
+        conn.commit()
+        
+        if removed_count > 0:
+            await update.message.reply_text(f"✅ Очистка завершена! Удалено {removed_count} несуществующих аккаунтов.")
+            
+            # Обновляем список для наглядности
+            banned_count = len(context.bot_data.get('banned', {}))
+            muted_count = len(context.bot_data.get('muted', {}))
+            await update.message.reply_text(f"📊 Текущая статистика:\n• Забанено: {banned_count}\n• Замьючено: {muted_count}")
+        else:
+            await update.message.reply_text("ℹ Несуществующие аккаунты не найдены.")
+        
+    except Exception as e:
+        logger.error(f"Ошибка очистки аккаунтов: {e}")
+        await update.message.reply_text(f"❌ Ошибка при очистке аккаунтов: {e}")
+    finally:
+        conn.close()
+
+async def welcome_new_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        if update.message and update.message.new_chat_members:
+            for member in update.message.new_chat_members:
+                username = member.username or member.first_name
+                # Отправляем приветственное сообщение
+                await update.message.reply_text(WELCOME_MESSAGE)
+                # Отправляем гифку после сообщения
+                await update.message.reply_animation(WELCOME_GIF)
+    except Exception as e:
+        print(f"Ошибка: {e}")
+
+async def donate_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(DONATE_MESSAGE)
+
+async def ping_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Проверка, что бот жив. Отвечает только владельцу, остальным молчит."""
+    user = update.effective_user
+    if not user or user.id != OWNER_ID:
+        return
+
+    started = time.perf_counter()
+    reply = await update.effective_message.reply_text("🏓 Понг...")
+    delay_ms = round((time.perf_counter() - started) * 1000)
+
+    minutes = int(time.monotonic() - START_TIME) // 60
+    await reply.edit_text(
+        f"🏓 Бот жив!\n"
+        f"Задержка: {delay_ms} мс\n"
+        f"Аптайм: {minutes // 60} ч {minutes % 60} мин"
+    )
+
+async def handle_all_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message:
+        return
+    
+    user = update.effective_user
+    if not user:
+        return
+    
+    # Обработка команды /check
+    if update.message.text and update.message.text.startswith('/check'):
+        return await check_payment(update, context)
+    
+    # Проверка бана
+    if user.id in context.bot_data.get("banned", {}):
+        await update.message.delete()
+        return
+    
+    # Проверка мута
+    if user.id in context.bot_data.get("muted", {}):
+        await update.message.delete()
+        
+        last_notify = context.bot_data["muted"][user.id]["last_notification"]
+        if time.time() - last_notify > 10800:  # 3 часа
+            context.bot_data["muted"][user.id]["last_notification"] = time.time()
+            save_mute(
+                user.id, 
+                context.bot_data["muted"][user.id]["username"], 
+                context.bot_data["muted"][user.id]["chat_id"], 
+                time.time()
+            )
+            
+            # Добавляем предупреждение о 3 неоплатах - бан
+            notification_text = (
+                f"🔇 Сообщение от {context.bot_data['muted'][user.id]['username']} удалено. "
+                f"Пользователь в муте.\n\n"
+                f"⚠️ 3 неоплаты - бан\n\n"
+                f"{PRICE_LIST}"
+            )
+            
+            await context.bot.send_message(
+                chat_id=context.bot_data["muted"][user.id]["chat_id"],
+                text=notification_text,
+                parse_mode=ParseMode.HTML
+            )
+        return
+    
+    # Удаление команд бота от не-админов
+    if not await is_admin(user.id):
+        bot_commands = ['/mute', '/unmute', '/ban', '/unban', '/banned', '/price']
+        if update.message.text and any(update.message.text.startswith(cmd) for cmd in bot_commands):
+            await update.message.delete()
+
+async def post_init(application):
+    application.bot_data.update(await load_data(application))
+
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    """Глобальный обработчик ошибок: пишет полный трейсбек в лог,
+    чтобы сбои в хендлерах (например, в записи в БД) больше не пропадали молча."""
+    logger.error("Необработанное исключение при обработке апдейта:", exc_info=context.error)
+    # При желании можно слать трейсбек админу в личку:
+    # import traceback
+    # tb = "".join(traceback.format_exception(None, context.error, context.error.__traceback__))
+    # try:
+    #     await context.bot.send_message(chat_id=<твой_id>, text=f"⚠️ Ошибка:\n<pre>{tb[-3500:]}</pre>", parse_mode=ParseMode.HTML)
+    # except Exception:
+    #     pass
+
+if __name__ == "__main__":
+    app = ApplicationBuilder() \
+        .token(TOKEN) \
+        .post_init(post_init) \
+        .build()
+    
+    app.add_handler(CommandHandler("ping", ping_command))
+    app.add_handler(CommandHandler("mute", mute_user))
+    app.add_handler(CommandHandler("unmute", unmute_user))
+    app.add_handler(CommandHandler("ban", ban_user))
+    app.add_handler(CommandHandler("unban", unban_user))
+    app.add_handler(CommandHandler("banned", list_banned))
+    app.add_handler(CommandHandler("price", price_info))
+    app.add_handler(CommandHandler("check", check_payment))
+    app.add_handler(CommandHandler("cleanup", cleanup_deleted_accounts))
+    app.add_handler(CommandHandler("donate", donate_command))
+    app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, welcome_new_member))
+    app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_all_messages))
+    app.add_handler(CallbackQueryHandler(handle_request_button, pattern="^req_"))
+    app.add_error_handler(error_handler)
+    
+    app.run_polling()

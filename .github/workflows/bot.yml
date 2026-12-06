@@ -1,0 +1,85 @@
+name: bot
+
+# Один запуск живёт 5 ч 40 мин (лимит GitHub - 6 часов). Запуск по расписанию,
+# пришедший в это время, ждёт в очереди и стартует сразу после остановки старого.
+on:
+  schedule:
+    - cron: "17 */3 * * *"
+  workflow_dispatch:
+
+# Два экземпляра с одним токеном работать не могут
+concurrency:
+  group: bot
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      DB_PATH: mute_bot.db
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - run: pip install -q -r requirements.txt
+
+      - name: Достать базу из кэша
+        uses: actions/cache/restore@v6
+        with:
+          path: mute_bot.db.enc
+          key: bot-db-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: bot-db-
+
+      - name: Расшифровать базу
+        env:
+          DB_KEY: ${{ secrets.DB_KEY }}
+        run: |
+          if [ -z "$DB_KEY" ]; then echo "::error::Не задан секрет DB_KEY"; exit 1; fi
+          if [ -f mute_bot.db.enc ]; then
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:DB_KEY -in mute_bot.db.enc -out "$DB_PATH"
+          else
+            echo "Сохранённой базы нет, бот начнёт с пустой"
+          fi
+
+      - name: Запустить бота
+        id: bot
+        env:
+          LOG_LEVEL: ERROR # логи публичного репозитория видны всем
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          OWNER_ID: ${{ secrets.OWNER_ID }}
+          ADMIN_IDS: ${{ secrets.ADMIN_IDS }}
+          CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
+          CHAT_IDS: ${{ secrets.CHAT_IDS }}
+          PAY_MIR: ${{ secrets.PAY_MIR }}
+          PAY_YOOMONEY: ${{ secrets.PAY_YOOMONEY }}
+          PAY_VISA_DONATE: ${{ secrets.PAY_VISA_DONATE }}
+          PAY_VISA_PRICE: ${{ secrets.PAY_VISA_PRICE }}
+          PAY_USDT: ${{ secrets.PAY_USDT }}
+        run: |
+          # GitHub прячет в логах секрет целиком, а ID в списках - по одному - нет
+          for id in ${ADMIN_IDS//,/ } ${CHAT_IDS//,/ }; do echo "::add-mask::$id"; done
+          exec timeout --preserve-status --signal=INT --kill-after=60 20400 python bot.py
+
+      - name: Зашифровать базу
+        id: encrypt
+        if: always() && steps.bot.outcome != 'skipped'
+        env:
+          DB_KEY: ${{ secrets.DB_KEY }}
+        run: |
+          if [ -f "$DB_PATH" ]; then
+            openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:DB_KEY -in "$DB_PATH" -out mute_bot.db.enc
+          fi
+
+      - name: Сохранить базу в кэш
+        if: always() && steps.encrypt.outcome == 'success'
+        uses: actions/cache/save@v6
+        with:
+          path: mute_bot.db.enc
+          key: bot-db-${{ github.run_id }}-${{ github.run_attempt }}
