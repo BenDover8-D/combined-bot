@@ -28,14 +28,14 @@ def require_env(name: str) -> str:
     return value
 
 TOKEN = require_env("BOT_TOKEN")
-OWNER_ID = int(require_env("OWNER_ID"))  # только этому пользователю отвечает /ping
+OWNER_ID = int(require_env("OWNER_ID"))  # /ping (только ему) и /rule34 (ему и админам)
 DB_PATH = os.environ.get("DB_PATH") or "mute_bot.db"
 START_TIME = time.monotonic()
 ADMIN_IDS = {int(x) for x in require_env("ADMIN_IDS").split(",")}
 CHANNEL_ID = int(require_env("CHANNEL_ID"))
 CHAT_IDS = [int(x) for x in require_env("CHAT_IDS").split(",")]
 CHAT_ID = CHAT_IDS[0]
-BOT_ID = 7826880140
+BOT_ID = 7808580493
 
 # Реквизиты
 PAY_MIR = require_env("PAY_MIR")
@@ -49,9 +49,20 @@ MUTE_GIF_ID = "CgACAgQAAxkBAAEe9L1opIRVSivzWpTcb4GJUwNdJfc_NwACugQAAk4i_VB6WLuDD
 BAN_GIF_ID = "CgACAgIAAxkBAAEe8jNoo2UEJrb7WnX6fn8lUYfnrnUqhQACskIAApVeiUnD6cEHheS4nTYE"
 WELCOME_GIF = "CgACAgIAAxkBAAEfNVRov657l46rPL6k2LpspV3k3ba0ggACBCIAApi24UiF1hB9lcBQ7zYE"
 
-WELCOME_MESSAGE = (
+RULES_MESSAGE = (
     "Правила чата:\n"
- 
+    "1. Спам, флуд, реклама — бан.\n"
+    "2. Запрещён весь жёсткий и мерзкий контент: зоофилия, педофилия, гей-порно, фейки — в бан сразу. Все остальное - можно\n"
+    "3. Вякнул на админа — получил нарушение.\n"
+    "4. Нарушил хоть что-то — улетел без слов.\n"
+    "5. Ведёшь себя неадекватно — бан моментальный\n\n"
+    "общество лучше:\n"
+    "6. Права новых участников аннулированы\n"
+    "7. Нефоров в мут\n"
+    "8. Фембоев вообще в концлагерь (чс)\n"
+    "9. Анимешников на фарш\n"
+    "10. Инцелов пускаем по кругу\n"
+    "11. Гойда каждый день"
 )
 
 DONATE_MESSAGE = (
@@ -1151,13 +1162,17 @@ async def welcome_new_member(update: Update, context: ContextTypes.DEFAULT_TYPE)
     try:
         if update.message and update.message.new_chat_members:
             for member in update.message.new_chat_members:
-                username = member.username or member.first_name
-                # Отправляем приветственное сообщение
-                await update.message.reply_text(WELCOME_MESSAGE)
-                # Отправляем гифку после сообщения
+                # Приветствуем гифкой, правила - по команде /rule34
                 await update.message.reply_animation(WELCOME_GIF)
     except Exception as e:
         print(f"Ошибка: {e}")
+
+async def rules_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Правила чата. Отвечает только админам и владельцу, остальным молчит."""
+    user = update.effective_user
+    if not user or (user.id != OWNER_ID and not await is_admin(user.id)):
+        return
+    await update.effective_message.reply_text(RULES_MESSAGE)
 
 async def donate_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(DONATE_MESSAGE)
@@ -1253,6 +1268,7 @@ if __name__ == "__main__":
         .build()
     
     app.add_handler(CommandHandler("ping", ping_command))
+    app.add_handler(CommandHandler("rule34", rules_command))
     app.add_handler(CommandHandler("mute", mute_user))
     app.add_handler(CommandHandler("unmute", unmute_user))
     app.add_handler(CommandHandler("ban", ban_user))
