@@ -529,6 +529,7 @@ known_members = {}  # (chat_id, user_id) -> имя, чтобы не писать
 def remember_member(chat_id, user):
     if user.is_bot or user.id == TELEGRAM_SERVICE_ID:
         return
+    not_members.discard((chat_id, user.id))
     if known_members.get((chat_id, user.id)) == user.full_name:
         return
     db_query('INSERT OR REPLACE INTO chat_members VALUES (?, ?, ?)', (chat_id, user.id, user.full_name))
@@ -548,6 +549,21 @@ def remember_username(user):
 def forget_username(username):
     known_usernames.pop(username.lower(), None)
     db_query('DELETE FROM username_cache WHERE username = ?', (username.lower(),))
+
+not_members = set()  # (chat_id, user_id) уже проверенных и не состоящих в чате
+
+async def remember_if_member(bot, chat_id, user):
+    """Человек из старого сообщения мог уже выйти: зовём на перекличку, только если он в чате."""
+    if not user or user.is_bot or (chat_id, user.id) in known_members or (chat_id, user.id) in not_members:
+        return
+    try:
+        member = await bot.get_chat_member(chat_id, user.id)
+    except TelegramError:
+        return
+    if member.status in ("member", "administrator", "creator") or getattr(member, "is_member", False):
+        remember_member(chat_id, member.user)
+    else:
+        not_members.add((chat_id, user.id))
 
 def forget_member(chat_id, user_id):
     known_members.pop((chat_id, user_id), None)
@@ -1204,9 +1220,12 @@ async def track_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif update.message:
         msg = update.message
         # Автор сообщения, на которое ответили, может писать ещё до запуска бота
-        for user in (msg.from_user, msg.reply_to_message and msg.reply_to_message.from_user,
-                     find_mentioned_user(msg), *(msg.new_chat_members or ())):
+        replied_to = msg.reply_to_message and msg.reply_to_message.from_user
+        mentioned = find_mentioned_user(msg)
+        for user in (msg.from_user, replied_to, mentioned, *(msg.new_chat_members or ())):
             remember_username(user)
+        for user in (replied_to, mentioned):
+            await remember_if_member(context.bot, chat.id, user)
         left = update.message.left_chat_member
         if update.message.from_user and not left:
             remember_member(chat.id, update.message.from_user)
