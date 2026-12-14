@@ -632,12 +632,7 @@ async def get_target_from_text(update: Update, context: ContextTypes.DEFAULT_TYP
         if user:
             forget_username(target_arg)
 
-    await update.message.reply_text(
-        f"❌ Не знаю, кто такой @{target_arg}.\n\n"
-        "Бот запоминает людей, когда видит их в чате. Попробуйте:\n"
-        "• ответить командой на сообщение пользователя;\n"
-        "• указать user_id вместо username."
-    )
+    await update.message.reply_text(f"❌ Пользователь @{target_arg} не найден.")
     return None
 
 async def validate_target(update: Update, target) -> bool:
