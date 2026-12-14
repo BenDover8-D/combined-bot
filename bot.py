@@ -1,4 +1,4 @@
-from telegram import Update, User
+from telegram import Update, User, MessageEntity
 from telegram.ext import ApplicationBuilder, Application, CommandHandler, MessageHandler, ContextTypes, filters, CallbackQueryHandler, TypeHandler
 from telegram.constants import ParseMode
 from telegram.error import RetryAfter, TelegramError
@@ -10,7 +10,6 @@ import os
 import asyncio
 import html
 import re
-import aiohttp
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 
@@ -366,12 +365,9 @@ async def load_data(context: ContextTypes.DEFAULT_TYPE):
         cursor.execute('SELECT username, user_id FROM username_cache')
         for row in cursor.fetchall():
             username, user_id = row
-            # Проверяем существование пользователя перед добавлением в кэш
-            if await check_user_exists(user_id, context):
-                data["username_cache"][username.lower()] = user_id
-            else:
-                # Удаляем несуществующих из кэша
-                cursor.execute('DELETE FROM username_cache WHERE username = ?', (username,))
+            # Без проверки каждого: с кэшем всех участников старт шёл бы минутами.
+            # Устаревшие записи отсеиваются при поиске.
+            data["username_cache"][username.lower()] = user_id
         
         conn.commit()
         logger.info(f"Загружено: {len(data['muted'])} мутов, {len(data['banned'])} банов")
@@ -538,6 +534,21 @@ def remember_member(chat_id, user):
     db_query('INSERT OR REPLACE INTO chat_members VALUES (?, ?, ?)', (chat_id, user.id, user.full_name))
     known_members[(chat_id, user.id)] = user.full_name
 
+known_usernames = {}  # username -> user_id, чтобы не писать в базу на каждое сообщение
+
+def remember_username(user):
+    if not user or user.is_bot or not user.username:
+        return
+    name = user.username.lower()
+    if known_usernames.get(name) == user.id:
+        return
+    save_username_cache(name, user.id)
+    known_usernames[name] = user.id
+
+def forget_username(username):
+    known_usernames.pop(username.lower(), None)
+    db_query('DELETE FROM username_cache WHERE username = ?', (username.lower(),))
+
 def forget_member(chat_id, user_id):
     known_members.pop((chat_id, user_id), None)
     db_query('DELETE FROM chat_members WHERE chat_id = ? AND user_id = ?', (chat_id, user_id))
@@ -554,118 +565,62 @@ async def is_bot(target_id: int) -> bool:
 async def get_target(update: Update):
     return update.message.reply_to_message.from_user if update.message.reply_to_message else None
 
-async def get_user_id_by_username(username: str):
-    """Получает ID пользователя по username через прямой запрос к Telegram API"""
-    try:
-        # Используем метод getChat для получения информации о пользователе
-        url = f"https://api.telegram.org/bot{TOKEN}/getChat"
-        data = {"chat_id": f"@{username}"}
-        
-        async with aiohttp.ClientSession() as session:
-            async with session.post(url, json=data) as response:
-                result = await response.json()
-                
-                if result.get('ok'):
-                    user_info = result['result']
-                    if 'id' in user_info:
-                        user_id = user_info['id']
-                        logger.info(f"Найден пользователь @{username} с ID: {user_id}")
-                        return user_id
-                
-                logger.warning(f"Пользователь @{username} не найден через API")
-                return None
-                
-    except Exception as e:
-        logger.error(f"Ошибка получения ID пользователя @{username}: {e}")
-        return None
+def find_mentioned_user(message):
+    """Упоминание человека без username: Telegram сам кладёт его в сообщение."""
+    for entity in message.entities or ():
+        if entity.type == MessageEntity.TEXT_MENTION and entity.user:
+            return entity.user
+    return None
+
+async def find_in_chats(context, user_id):
+    """Участник по ID в любом из наших чатов (в том числе вышедший или забаненный)."""
+    for cid in CHAT_IDS:
+        try:
+            return (await context.bot.get_chat_member(cid, user_id)).user
+        except TelegramError:
+            pass
+    return None
 
 async def get_target_from_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Получает пользователя из текста команды (username или ID)"""
+    """Получает пользователя из текста команды (@username, упоминание или ID)"""
+    mentioned = find_mentioned_user(update.message)
+    if mentioned:
+        return mentioned
+
     text = update.message.text.strip().split()
     if len(text) < 2:
         await update.message.reply_text("❌ Укажите @username или user_id после команды!")
         return None
-    
+
     target_arg = text[1]
-    
-    # Если передан числовой ID
+
     if target_arg.isdigit():
-        user_id = int(target_arg)
-        for cid in CHAT_IDS:
-            try:
-                chat_member = await context.bot.get_chat_member(cid, user_id)
-                await update.message.reply_text(f"✅ Найден пользователь по ID: {user_id}")
-                return chat_member.user
-            except Exception:
-                pass
-        logger.error(f"Ошибка поиска пользователя по ID {user_id}: не найден ни в одном чате")
-        await update.message.reply_text(f"❌ Пользователь с ID {user_id} не найден в чатах!")
-        return None
-    
-    # Если передан username (с @ или без)
-    if target_arg.startswith('@'):
-        target_arg = target_arg[1:]
-    
+        user = await find_in_chats(context, int(target_arg))
+        if not user:
+            await update.message.reply_text(f"❌ Пользователь с ID {target_arg} не найден в чатах!")
+        return user
+
+    target_arg = target_arg.lstrip('@')
     if not target_arg:
         await update.message.reply_text("❌ Укажите @username после команды!")
         return None
-    
-    # Сначала проверяем кэш
+
+    # Telegram не даёт ботам искать людей по username: берём ID из того,
+    # что бот видел в чате сам (сообщения, входы, ответы на старые сообщения)
     cached_user_id = get_username_cache(target_arg)
     if cached_user_id:
-        for cid in CHAT_IDS:
-            try:
-                chat_member = await context.bot.get_chat_member(cid, cached_user_id)
-                await update.message.reply_text(f"✅ Найден пользователь @{target_arg} (ID: {cached_user_id}) из кэша")
-                return chat_member.user
-            except Exception:
-                pass
-        logger.error(f"Ошибка поиска пользователя по кэшированному ID {cached_user_id}: не в чатах")
-    
-    # Пытаемся получить ID через Telegram API
-    await update.message.reply_text(f"🔍 Ищу пользователя @{target_arg} через Telegram API...")
-    user_id = await get_user_id_by_username(target_arg)
-    
-    if user_id:
-        for cid in CHAT_IDS:
-            try:
-                chat_member = await context.bot.get_chat_member(cid, user_id)
-                await update.message.reply_text(f"✅ Найден пользователь @{target_arg} (ID: {user_id})")
-                save_username_cache(target_arg, user_id)
-                if 'username_cache' in context.bot_data:
-                    context.bot_data['username_cache'][target_arg.lower()] = user_id
-                return chat_member.user
-            except Exception:
-                pass
-        logger.error(f"Пользователь @{target_arg} найден через API, но не в чатах")
-        await update.message.reply_text(f"❌ Пользователь @{target_arg} найден, но его нет ни в одном чате!")
-        return None
-    
-    # Если не нашли через API, ищем в истории сообщений
-    await update.message.reply_text(f"🔍 Ищу @{target_arg} в истории сообщений...")
-    try:
-        async for message in context.bot.get_chat_history(chat_id=update.effective_chat.id, limit=100):
-            if message.from_user and message.from_user.username:
-                if message.from_user.username.lower() == target_arg.lower():
-                    user_id = message.from_user.id
-                    await update.message.reply_text(f"✅ Найден пользователь @{target_arg} (ID: {user_id}) в истории")
-                    
-                    # Сохраняем в кэш
-                    save_username_cache(target_arg, user_id)
-                    if 'username_cache' in context.bot_data:
-                        context.bot_data['username_cache'][target_arg.lower()] = user_id
-                        
-                    return message.from_user
-    except Exception as e:
-        logger.error(f"Ошибка поиска в истории: {e}")
-    
-    # Если не нашли, предлагаем альтернативы
+        user = await find_in_chats(context, cached_user_id)
+        # Username мог смениться или перейти к другому человеку
+        if user and (user.username or '').lower() == target_arg.lower():
+            return user
+        if user:
+            forget_username(target_arg)
+
     await update.message.reply_text(
-        f"❌ Пользователь @{target_arg} не найден.\n\n"
-        "Попробуйте:\n"
-        "• Ответить на сообщение пользователя\n"
-        "• Использовать user_id вместо username\n"
-        "• Убедиться, что username правильный"
+        f"❌ Не знаю, кто такой @{target_arg}.\n\n"
+        "Бот запоминает людей, когда видит их в чате. Попробуйте:\n"
+        "• ответить командой на сообщение пользователя;\n"
+        "• указать user_id вместо username."
     )
     return None
 
@@ -1241,11 +1196,17 @@ async def track_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if update.chat_member:
         member = update.chat_member.new_chat_member
+        remember_username(member.user)
         if member.status in ("left", "kicked") or getattr(member, "is_member", True) is False:
             forget_member(chat.id, member.user.id)
         else:
             remember_member(chat.id, member.user)
     elif update.message:
+        msg = update.message
+        # Автор сообщения, на которое ответили, может писать ещё до запуска бота
+        for user in (msg.from_user, msg.reply_to_message and msg.reply_to_message.from_user,
+                     find_mentioned_user(msg), *(msg.new_chat_members or ())):
+            remember_username(user)
         left = update.message.left_chat_member
         if update.message.from_user and not left:
             remember_member(chat.id, update.message.from_user)
