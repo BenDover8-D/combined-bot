@@ -744,13 +744,14 @@ async def ban_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
     banned_in_chat = False
     for cid in CHAT_IDS:
         try:
-            await context.bot.ban_chat_member(cid, target.id)
+            # revoke_messages=True удаляет всю историю сообщений забаненного
+            await context.bot.ban_chat_member(cid, target.id, revoke_messages=True)
             banned_in_chat = True
         except Exception as e:
             logger.error(f"Ошибка бана в чате {cid}: {e}")
 
     try:
-        await context.bot.ban_chat_member(CHANNEL_ID, target.id)
+        await context.bot.ban_chat_member(CHANNEL_ID, target.id, revoke_messages=True)
         banned_in_channel = True
     except Exception as e:
         logger.error(f"Ошибка бана в канале: {e}")
@@ -961,7 +962,7 @@ async def handle_request_button(update: Update, context: ContextTypes.DEFAULT_TY
         if unpaid_count >= 3:
             try:
                 for cid in CHAT_IDS:
-                    await context.bot.ban_chat_member(cid, user_id)
+                    await context.bot.ban_chat_member(cid, user_id, revoke_messages=True)
                 save_ban(user_id, username, True, False)
                 context.bot_data.setdefault("banned", {})[user_id] = {
                     "username": username,
