@@ -1336,6 +1336,79 @@ async def rules_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def donate_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(DONATE_MESSAGE)
 
+report_cooldown = {}  # user_id -> время последней жалобы, чтобы /report не стал флудом
+
+def mention_html(user):
+    return f'<a href="tg://user?id={user.id}">{html.escape(user.full_name)}</a>'
+
+def chat_message_link(chat_id, message_id):
+    """Ссылка на сообщение в супергруппе: из -100<внутренний_id> в t.me/c/<id>."""
+    s = str(chat_id)
+    return f"https://t.me/c/{s[4:]}/{message_id}" if s.startswith("-100") else None
+
+async def report_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/report ответом на сообщение - жалоба владельцу и админам в личку."""
+    msg, chat, reporter = update.effective_message, update.effective_chat, update.effective_user
+    if not chat or chat.id not in CHAT_IDS or not reporter:
+        return
+
+    async def drop():
+        try:
+            await msg.delete()
+        except TelegramError:
+            pass
+
+    reported = msg.reply_to_message
+    if not reported or not reported.from_user:
+        # Без молчаливого ответа в чат: подсказку шлём жалобщику в личку
+        try:
+            await context.bot.send_message(
+                reporter.id, "Чтобы пожаловаться, ответьте на сообщение командой /report [причина]."
+            )
+        except TelegramError:
+            pass
+        await drop()
+        return
+
+    # Антифлуд: не чаще раза в минуту на человека
+    now = time.time()
+    if now - report_cooldown.get(reporter.id, 0) < 60:
+        await drop()
+        return
+    report_cooldown[reporter.id] = now
+
+    target = reported.from_user
+    if target.id == BOT_ID or await is_staff(target):
+        await drop()
+        return
+
+    parts = (msg.text or "").split(maxsplit=1)
+    reason = html.escape(parts[1][:500]) if len(parts) > 1 else "не указана"
+    quoted = reported.text or reported.caption or ""
+    quoted = html.escape(quoted[:300]) if quoted else "(без текста)"
+    link = chat_message_link(chat.id, reported.message_id)
+
+    report = (
+        f"🚨 <b>Жалоба</b>\n\n"
+        f"На: {mention_html(target)} (id: {target.id})\n"
+        f"От: {mention_html(reporter)} (id: {reporter.id})\n"
+        f"Чат: {html.escape(chat.title or str(chat.id))}\n"
+        f"Причина: {reason}\n\n"
+        f"Сообщение: {quoted}"
+    )
+    if link:
+        report += f'\n\n<a href="{link}">Перейти к сообщению</a>'
+
+    for staff_id in {OWNER_ID, *ADMIN_IDS}:
+        try:
+            await context.bot.send_message(
+                staff_id, report, parse_mode=ParseMode.HTML, disable_web_page_preview=True
+            )
+        except TelegramError as e:
+            logger.error(f"Не удалось отправить жалобу {staff_id}: {e}")
+
+    await drop()
+
 async def ping_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Проверка, что бот жив. Отвечает только владельцу, остальным молчит."""
     user = update.effective_user
@@ -1441,6 +1514,7 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("check", check_payment))
     app.add_handler(CommandHandler("cleanup", cleanup_deleted_accounts))
     app.add_handler(CommandHandler("donate", donate_command))
+    app.add_handler(CommandHandler("report", report_command))
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, welcome_new_member))
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_all_messages))
     app.add_handler(CallbackQueryHandler(handle_request_button, pattern="^req_"))
